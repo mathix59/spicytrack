@@ -3,7 +3,7 @@ packages:
   - "packages/*"
 
 overrides:
-  fastify: 5.12.8
+  fastify: 5.12.9
   # Patched releases of vulnerable transitive build and test tooling (pnpm audit).
   js-yaml@3: ^3.15.2
   brace-expansion@1: ^1.1.20
@@ -11,7 +11,13 @@ overrides:
   browserslist: ^4.28.7
   markdown-it@14: ^14.3.3
   # Same API, patched minimatch: @fastify/static only globs its own root with fixed patterns.
-  '@fastify/static>glob': ^14.0.3
+  '@fastify/static>glob': ^14.0.9
+  # Patched releases within the same major, for dev and test tooling (jest, @nestjs/cli, vite).
+  cross-spawn@7: ^7.1.2
+  semver@6: ^6.3.2
+  semver@7: ^7.8.6
+  terser@5: ^5.51.4
+  minimatch@11: ^11.0.13
   # drizzle-kit ships in the API image for migrations and only uses esbuild to load the config
   # and schema. The esbuild 0.25 binaries are built with a Go release that has known
   # vulnerabilities, which the image scan reports.
