@@ -35,7 +35,9 @@ WORKDIR /app
 ENV NODE_ENV=production
 # The services only run `node`: the package managers bundled with the base image are removed so
 # their own dependencies are not shipped (and scanned). Alpine packages are brought up to date
-# because the base image is rebuilt less often than security fixes land.
+# because the base image is rebuilt less often than security fixes land. CI passes the day as
+# PACKAGES_DATE so a cached layer is at most a day old.
+ARG PACKAGES_DATE
 RUN apk upgrade --no-cache \
     && apk add --no-cache git \
     && rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack /opt/yarn-* \

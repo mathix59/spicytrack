@@ -21,7 +21,8 @@ RUN pnpm --filter web build
 
 FROM nginx:1.30-alpine AS runner
 # Alpine packages are brought up to date because the base image is rebuilt less often than
-# security fixes land.
+# security fixes land. CI passes the day as PACKAGES_DATE so a cached layer is at most a day old.
+ARG PACKAGES_DATE
 RUN apk upgrade --no-cache
 COPY apps/web/nginx-main.conf /etc/nginx/nginx.conf
 COPY apps/web/nginx.conf /etc/nginx/conf.d/default.conf
