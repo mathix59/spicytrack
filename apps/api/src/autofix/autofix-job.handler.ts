@@ -370,12 +370,12 @@ export class AutofixJobHandler {
             ? null
             : {
                 limitMicros,
-                estimateCostMicros: (usage) =>
+                estimateCostMicros: (requests) =>
                   this.aiUsageService.estimateCostMicros({
                     organizationId: run.organizationId,
                     provider: aiConfig.provider,
                     model: aiConfig.model,
-                    ...usage,
+                    requests,
                   }),
               },
       });
@@ -391,6 +391,7 @@ export class AutofixJobHandler {
         outputTokens: agentResult.outputTokens,
         cacheReadTokens: agentResult.cacheReadTokens,
         cacheWriteTokens: agentResult.cacheWriteTokens,
+        requests: agentResult.requests,
       });
       await this.addUsage(run, agentResult, usage.estimatedCostMicros);
 

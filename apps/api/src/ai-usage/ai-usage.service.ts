@@ -19,14 +19,52 @@ type Rates = Record<string, number>;
 type BillingContext = Record<string, string | boolean | number | null | undefined>;
 type PricingConfig = {
   baseRatesPerMillion?: Rates;
+  /** Above this prompt length (input tokens of one call), the call uses the "long" contextTier. */
+  longContextThresholdTokens?: number;
   derivedUsageRates?: Record<string, { from: string; multiplier: number }>;
-  variants?: Array<{ when: BillingContext; baseRatesPerMillion?: Rates; ratesPerMillion?: Rates }>;
+  variants?: Array<{
+    when: BillingContext;
+    baseRatesPerMillion?: Rates;
+    ratesPerMillion?: Rates;
+  }>;
   modifiers?: Array<{
     when: BillingContext;
     multiplier: number;
     appliesTo: "all_token_usage" | string[];
   }>;
 };
+
+/** One model call. Long-context prices depend on the prompt length of each call. */
+export type RequestUsage = {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+};
+
+// Usage is normalized to Anthropic-style dimensions; OpenAI and Google rates use their own names.
+const RATE_ALIASES: Record<string, string> = {
+  input_tokens: "base_input_tokens",
+  cached_input_tokens: "cache_read_input_tokens",
+  cache_write_tokens: "cache_creation_input_tokens",
+};
+
+function canonicalRates(rates: Rates) {
+  const result = { ...rates };
+  for (const [alias, dimension] of Object.entries(RATE_ALIASES)) {
+    if (result[dimension] === undefined && result[alias] !== undefined) {
+      result[dimension] = result[alias];
+    }
+  }
+  // Cache writes reported without a TTL are default 5-minute writes on Anthropic.
+  if (
+    result.cache_creation_input_tokens === undefined &&
+    result.cache_write_5m_input_tokens !== undefined
+  ) {
+    result.cache_creation_input_tokens = result.cache_write_5m_input_tokens;
+  }
+  return result;
+}
 
 export function normalizeUsage(
   input: UsageDimensions & {
@@ -86,7 +124,7 @@ export function normalizeUsage(
   };
 }
 
-function estimate(d: UsageDimensions, rates: Rates) {
+export function estimate(d: UsageDimensions, rates: Rates) {
   const dollars = Object.entries(d).reduce(
     (sum, [dimension, tokens]) => sum + (tokens * (rates[dimension] ?? 0)) / 1_000_000,
     0,
@@ -98,7 +136,7 @@ function matches(context: BillingContext, when: BillingContext) {
   return Object.entries(when).every(([key, value]) => context[key] === value);
 }
 
-function resolveRates(
+export function resolveRates(
   baseRates: Rates,
   config: PricingConfig,
   dimensions: UsageDimensions,
@@ -114,6 +152,7 @@ function resolveRates(
   for (const [dimension, definition] of Object.entries(config.derivedUsageRates ?? {})) {
     rates[dimension] = (rates[definition.from] ?? 0) * definition.multiplier;
   }
+  Object.assign(rates, canonicalRates(rates));
   for (const modifier of config.modifiers ?? []) {
     if (!matches(context, modifier.when)) continue;
     const dimensionsToModify =
@@ -125,6 +164,40 @@ function resolveRates(
     }
   }
   return rates;
+}
+
+function sumRequests(requests: RequestUsage[]): RequestUsage {
+  return requests.reduce<RequestUsage>(
+    (total, call) => ({
+      inputTokens: total.inputTokens + call.inputTokens,
+      outputTokens: total.outputTokens + call.outputTokens,
+      cacheReadTokens: total.cacheReadTokens + call.cacheReadTokens,
+      cacheWriteTokens: total.cacheWriteTokens + call.cacheWriteTokens,
+    }),
+    {
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+    },
+  );
+}
+
+/** Usage dimensions of one call. Extra metered units (searches, ...) go with the first call only. */
+function callUsage(extra: UsageDimensions | undefined, call: RequestUsage, index: number) {
+  return normalizeUsage(index === 0 ? { ...extra, ...call } : { ...call });
+}
+
+/** Billing context of one call: "long" when its prompt is above the model's long-context threshold. */
+export function callContext(
+  context: BillingContext,
+  config: PricingConfig,
+  inputTokens: number,
+): BillingContext {
+  if (context.contextTier !== undefined) return context;
+  const threshold = config.longContextThresholdTokens;
+  const long = threshold !== undefined && inputTokens > threshold;
+  return { ...context, contextTier: long ? "long" : "short" };
 }
 
 function legacyRates(provider: string, model: string | null): Rates | null {
@@ -168,9 +241,11 @@ export class AiUsageService {
     outputTokens?: number;
     cacheReadTokens?: number;
     cacheWriteTokens?: number;
+    /** The model calls behind these totals, so long-context prices apply to the right calls. */
+    requests?: RequestUsage[];
     billingContext?: BillingContext;
   }) {
-    const { model, dimensions, billingContext, pricing, rates, estimatedCostMicros } =
+    const { model, dimensions, billingContext, pricing, rates, longRates, estimatedCostMicros } =
       await this.price(input);
     const inputTokens =
       (dimensions.base_input_tokens ?? 0) +
@@ -196,7 +271,11 @@ export class AiUsageService {
       usageDimensions: dimensions,
       pricingRuleId: pricing?.id ?? null,
       pricingSnapshot: rates
-        ? { ratesPerMillion: rates, source: pricing ? "catalog" : "environment" }
+        ? {
+            ratesPerMillion: rates,
+            ...(longRates ? { longContextRatesPerMillion: longRates } : {}),
+            source: pricing ? "catalog" : "environment",
+          }
         : null,
       billingContext,
       estimatedCostMicros,
@@ -221,15 +300,18 @@ export class AiUsageService {
     outputTokens?: number;
     cacheReadTokens?: number;
     cacheWriteTokens?: number;
+    requests?: RequestUsage[];
     billingContext?: BillingContext;
   }) {
     const tokenUsage: UsageDimensions = { ...input.usage };
-    if (input.inputTokens !== undefined) tokenUsage.inputTokens = input.inputTokens;
-    if (input.outputTokens !== undefined) tokenUsage.outputTokens = input.outputTokens;
-    if (input.cacheReadTokens !== undefined) tokenUsage.cacheReadTokens = input.cacheReadTokens;
-    if (input.cacheWriteTokens !== undefined) tokenUsage.cacheWriteTokens = input.cacheWriteTokens;
+    const totals = input.requests ? sumRequests(input.requests) : input;
+    if (totals.inputTokens !== undefined) tokenUsage.inputTokens = totals.inputTokens;
+    if (totals.outputTokens !== undefined) tokenUsage.outputTokens = totals.outputTokens;
+    if (totals.cacheReadTokens !== undefined) tokenUsage.cacheReadTokens = totals.cacheReadTokens;
+    if (totals.cacheWriteTokens !== undefined)
+      tokenUsage.cacheWriteTokens = totals.cacheWriteTokens;
     const dimensions = normalizeUsage(tokenUsage);
-    const billingContext = input.billingContext ?? { processingMode: "standard" };
+    let billingContext = input.billingContext ?? { processingMode: "standard" };
     // No model configured means the provider default: price (and record) that model.
     const model = input.model ?? DEFAULT_MODELS[input.provider as AiProvider] ?? null;
     const pricing = await this.resolvePricing(
@@ -238,12 +320,62 @@ export class AiUsageService {
       model,
       billingContext,
     );
-    const fallback = legacyRates(input.provider, model) ?? legacyRates(input.provider, null);
-    const rates = pricing
-      ? resolveRates(pricing.rates, pricing.config, dimensions, billingContext)
-      : fallback;
-    const estimatedCostMicros = rates ? estimate(dimensions, rates) : null;
-    return { model, dimensions, billingContext, pricing, rates, estimatedCostMicros };
+    if (!pricing) {
+      const fallback = legacyRates(input.provider, model) ?? legacyRates(input.provider, null);
+      const rates = fallback ? canonicalRates(fallback) : null;
+      const estimatedCostMicros = rates ? estimate(dimensions, rates) : null;
+      return {
+        model,
+        dimensions,
+        billingContext,
+        pricing,
+        rates,
+        longRates: null,
+        estimatedCostMicros,
+      };
+    }
+
+    // Without the individual calls, the totals are priced as one call.
+    const calls: RequestUsage[] = input.requests ?? [
+      {
+        inputTokens: totals.inputTokens ?? 0,
+        outputTokens: totals.outputTokens ?? 0,
+        cacheReadTokens: totals.cacheReadTokens ?? 0,
+        cacheWriteTokens: totals.cacheWriteTokens ?? 0,
+      },
+    ];
+    let estimatedCostMicros = 0;
+    let rates: Rates | null = null;
+    let longRates: Rates | null = null;
+    let longCalls = 0;
+    for (const [index, call] of calls.entries()) {
+      const callDimensions = callUsage(input.usage, call, index);
+      const context = callContext(billingContext, pricing.config, call.inputTokens);
+      const callRates = resolveRates(pricing.rates, pricing.config, callDimensions, context);
+      estimatedCostMicros += estimate(callDimensions, callRates);
+      if (context.contextTier === "long") {
+        longCalls += 1;
+        longRates ??= callRates;
+      } else {
+        rates ??= callRates;
+      }
+    }
+    rates ??= resolveRates(
+      pricing.rates,
+      pricing.config,
+      dimensions,
+      callContext(billingContext, pricing.config, 0),
+    );
+    if (longCalls > 0) billingContext = { ...billingContext, longContextRequests: longCalls };
+    return {
+      model,
+      dimensions,
+      billingContext,
+      pricing,
+      rates,
+      longRates,
+      estimatedCostMicros,
+    };
   }
 
   /** What this usage would cost, without recording it. Null when the model has no known price. */
@@ -251,10 +383,11 @@ export class AiUsageService {
     organizationId: string;
     provider: string;
     model: string | null;
-    inputTokens: number;
-    outputTokens: number;
-    cacheReadTokens: number;
-    cacheWriteTokens: number;
+    inputTokens?: number;
+    outputTokens?: number;
+    cacheReadTokens?: number;
+    cacheWriteTokens?: number;
+    requests?: RequestUsage[];
   }): Promise<number | null> {
     return (await this.price(input)).estimatedCostMicros;
   }
@@ -394,7 +527,8 @@ export class AiUsageService {
           or(isNull(aiModelPricingRules.effectiveTo), gte(aiModelPricingRules.effectiveTo, now)),
         ),
       )
-      .orderBy(desc(aiModelPricingRules.effectiveFrom))
+      // Every catalog sync adds its rules: on equal dates, the latest catalog wins.
+      .orderBy(desc(aiModelPricingRules.effectiveFrom), desc(aiModelPricingRules.createdAt))
       .limit(1);
     const rule = rows[0];
     return rule

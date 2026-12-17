@@ -6,7 +6,7 @@ import { AuditService } from "../audit/audit.service";
 import { AiBudgetService } from "../ai-usage/ai-budget.service";
 import { AiUsageService } from "../ai-usage/ai-usage.service";
 import { AutofixService } from "../autofix/autofix.service";
-import { resolveModel } from "../autofix/agent";
+import { resolveModel, stepUsages } from "../autofix/agent";
 import { DATABASE } from "../database/database.provider";
 import type { DatabaseClient } from "../database/database.provider";
 import { events, issues, issueTriageRuns, releases } from "../database/schema";
@@ -101,6 +101,7 @@ export class IssueTriageService {
       outputTokens: result.totalUsage.outputTokens ?? 0,
       cacheReadTokens: result.totalUsage.inputTokenDetails.cacheReadTokens ?? 0,
       cacheWriteTokens: result.totalUsage.inputTokenDetails.cacheWriteTokens ?? 0,
+      requests: stepUsages(result.steps),
     });
     const [triageRun] = await this.db
       .insert(issueTriageRuns)

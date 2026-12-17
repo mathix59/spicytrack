@@ -55,6 +55,8 @@ export interface RootCauseAnalysis {
 }
 
 export interface AgentResult extends TokenUsage {
+  /** Usage of each model call; long-context prices depend on each call's prompt length. */
+  requests: TokenUsage[];
   summary: string;
   filesChanged: string[];
   analysis: RootCauseAnalysis | null;
@@ -65,7 +67,7 @@ export interface AgentResult extends TokenUsage {
 /** Spending limit of one agent run, checked after every model call. */
 export interface AgentSpendLimit {
   limitMicros: number;
-  estimateCostMicros: (usage: TokenUsage) => Promise<number | null>;
+  estimateCostMicros: (requests: TokenUsage[]) => Promise<number | null>;
 }
 
 export function resolveModel(input: {
@@ -146,22 +148,31 @@ export async function resolveWritableInRepo(
   return { absolute, relative };
 }
 
-export function sumUsage(
-  steps: ReadonlyArray<{
-    usage: {
-      inputTokens?: number;
-      outputTokens?: number;
-      inputTokenDetails?: { cacheReadTokens?: number; cacheWriteTokens?: number };
-    };
-  }>,
-): TokenUsage {
-  return steps.reduce<TokenUsage>(
-    (total, step) => ({
-      inputTokens: total.inputTokens + (step.usage.inputTokens ?? 0),
-      outputTokens: total.outputTokens + (step.usage.outputTokens ?? 0),
-      cacheReadTokens: total.cacheReadTokens + (step.usage.inputTokenDetails?.cacheReadTokens ?? 0),
-      cacheWriteTokens:
-        total.cacheWriteTokens + (step.usage.inputTokenDetails?.cacheWriteTokens ?? 0),
+type StepWithUsage = {
+  usage: {
+    inputTokens?: number;
+    outputTokens?: number;
+    inputTokenDetails?: { cacheReadTokens?: number; cacheWriteTokens?: number };
+  };
+};
+
+/** Usage of each model call (one per step). */
+export function stepUsages(steps: ReadonlyArray<StepWithUsage>): TokenUsage[] {
+  return steps.map((step) => ({
+    inputTokens: step.usage.inputTokens ?? 0,
+    outputTokens: step.usage.outputTokens ?? 0,
+    cacheReadTokens: step.usage.inputTokenDetails?.cacheReadTokens ?? 0,
+    cacheWriteTokens: step.usage.inputTokenDetails?.cacheWriteTokens ?? 0,
+  }));
+}
+
+export function sumUsage(steps: ReadonlyArray<StepWithUsage>): TokenUsage {
+  return stepUsages(steps).reduce<TokenUsage>(
+    (total, call) => ({
+      inputTokens: total.inputTokens + call.inputTokens,
+      outputTokens: total.outputTokens + call.outputTokens,
+      cacheReadTokens: total.cacheReadTokens + call.cacheReadTokens,
+      cacheWriteTokens: total.cacheWriteTokens + call.cacheWriteTokens,
     }),
     { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
   );
@@ -346,7 +357,7 @@ export async function runAutofixAgent(input: {
 
   const stopForBudget: StopCondition<ToolSet> = async ({ steps }) => {
     if (!input.spendLimit) return false;
-    const spent = await input.spendLimit.estimateCostMicros(sumUsage(steps));
+    const spent = await input.spendLimit.estimateCostMicros(stepUsages(steps));
     stoppedForBudget = spent !== null && spent >= input.spendLimit.limitMicros;
     return stoppedForBudget;
   };
@@ -377,6 +388,7 @@ export async function runAutofixAgent(input: {
     filesChanged: [...written],
     analysis: finalAnalysis,
     stoppedForBudget,
+    requests: stepUsages(result.steps),
     ...usage,
   };
 }
