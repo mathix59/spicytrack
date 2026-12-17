@@ -3,7 +3,7 @@
  * Do not edit manually.
  * SpicyTrack API
  * SpicyTrack product and ingest API
- * OpenAPI spec version: 1.2.3
+ * OpenAPI spec version: 1.2.4
  */
 import {
   useMutation,
